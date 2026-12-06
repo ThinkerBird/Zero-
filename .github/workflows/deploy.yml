@@ -2,11 +2,15 @@ name: Build Zero Android APK
 
 on:
   push:
+    branches:
+      - main
+      - master
     tags:
       - 'v*'
+  workflow_dispatch:
 
 concurrency:
-  group: 'android-build'
+  group: 'android-build-${{ github.ref }}'
   cancel-in-progress: true
 
 permissions:
@@ -56,6 +60,18 @@ jobs:
 
       - name: Sync native Android project
         run: |
+          if [ ! -f android/gradlew ] || [ ! -f android/gradle/wrapper/gradle-wrapper.jar ] || [ ! -f android/build.gradle ]; then
+            mkdir -p /tmp/cap-android-tpl
+            tar -xzf node_modules/@capacitor/cli/assets/android-template.tar.gz -C /tmp/cap-android-tpl
+            for f in build.gradle settings.gradle gradle.properties gradlew gradlew.bat; do
+              [ -f "android/$f" ] || cp "/tmp/cap-android-tpl/$f" "android/$f"
+            done
+            if [ ! -f android/gradle/wrapper/gradle-wrapper.jar ] || [ ! -f android/gradle/wrapper/gradle-wrapper.properties ]; then
+              mkdir -p android/gradle/wrapper
+              cp -n /tmp/cap-android-tpl/gradle/wrapper/* android/gradle/wrapper/
+            fi
+            rm -rf /tmp/cap-android-tpl
+          fi
           npx cap sync android
           APP_VERSION="${{ steps.get_version.outputs.version }}"
           sed -i "s/versionName \".*\"/versionName \"$APP_VERSION\"/g" android/app/build.gradle
@@ -69,10 +85,14 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
-            echo "Missing required Android release signing secrets."
+            echo "::error::Missing required Android release signing secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD)."
             exit 1
           fi
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$RUNNER_TEMP/release.keystore"
+          if [ ! -s "$RUNNER_TEMP/release.keystore" ]; then
+            echo "::error::Decoded release keystore is empty."
+            exit 1
+          fi
           chmod 600 "$RUNNER_TEMP/release.keystore"
 
       - name: Compile Signed Android Release APK
@@ -101,12 +121,13 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Publish to GitHub Releases
+      - name: Draft / Publish GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
-        if: startsWith(github.ref, 'refs/tags/v')
         with:
           tag_name: v${{ steps.get_version.outputs.version }}
+          target_commitish: ${{ github.sha }}
           name: Zero v${{ steps.get_version.outputs.version }}
+          draft: ${{ !startsWith(github.ref, 'refs/tags/v') }}
           files: |
             android/app/build/outputs/apk/release/Zero-v${{ steps.get_version.outputs.version }}.apk
             android/app/build/outputs/apk/release/Zero-Android.apk

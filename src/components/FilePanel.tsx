@@ -11,6 +11,8 @@ interface FilePanelProps {
   onClearFiles: () => void;
   autoDownload: boolean;
   onToggleAutoDownload: () => void;
+  allowUnauthenticatedLegacy?: boolean;
+  onToggleAllowUnauthenticatedLegacy?: () => void;
   onNotifyDownload?: (filename: string) => void;
 }
 
@@ -22,6 +24,8 @@ export const FilePanel: React.FC<FilePanelProps> = ({
   onClearFiles,
   autoDownload,
   onToggleAutoDownload,
+  allowUnauthenticatedLegacy = false,
+  onToggleAllowUnauthenticatedLegacy,
   onNotifyDownload,
 }) => {
   const isEncrypt = mode === 'encrypt';
@@ -144,17 +148,41 @@ export const FilePanel: React.FC<FilePanelProps> = ({
         </p>
       </div>
 
-      {/* Auto Download Checkbox */}
-      <div className="flex items-center justify-between text-xs text-[var(--text-secondary)] pt-1">
-        <label className="flex items-center gap-2 cursor-pointer select-none">
-          <input
-            type="checkbox"
-            checked={autoDownload}
-            onChange={onToggleAutoDownload}
-            className="w-3.5 h-3.5 rounded border-[var(--border)] text-[var(--accent)] focus-ring bg-[var(--bg-subtle)] cursor-pointer"
-          />
-          <span>Auto-download processed files</span>
-        </label>
+      {/* Auto Download & Legacy Opt-in Checkboxes */}
+      <div className="space-y-2 pt-1 text-xs text-[var(--text-secondary)]">
+        <div className="flex items-center justify-between">
+          <label className="flex items-center gap-2 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={autoDownload}
+              onChange={onToggleAutoDownload}
+              className="w-3.5 h-3.5 rounded border-[var(--border)] text-[var(--accent)] focus-ring bg-[var(--bg-subtle)] cursor-pointer"
+            />
+            <span>Auto-download processed files</span>
+          </label>
+        </div>
+
+        {!isEncrypt && onToggleAllowUnauthenticatedLegacy && (
+          <div className="space-y-1.5">
+            <label className="flex items-center gap-2 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={allowUnauthenticatedLegacy}
+                onChange={onToggleAllowUnauthenticatedLegacy}
+                className="w-3.5 h-3.5 rounded border-[var(--border)] text-[var(--color-warning)] focus-ring bg-[var(--bg-subtle)] cursor-pointer"
+              />
+              <span>Allow unauthenticated legacy V1/V3 files</span>
+            </label>
+            {allowUnauthenticatedLegacy && (
+              <div className="flex items-start gap-2 p-2.5 rounded-lg border border-[var(--color-warning)]/30 bg-[var(--color-warning-bg)] text-[var(--color-warning)] text-[11px]">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span>
+                  Warning: Legacy V1 and V3 formats do not authenticate file headers or restored filenames. Only enable for your own trusted older archives.
+                </span>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Compact File Rows */}
@@ -216,21 +244,25 @@ export const FilePanel: React.FC<FilePanelProps> = ({
                         <CheckCircle2 className="w-3.5 h-3.5" />
                         Done
                       </span>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          const targetBlob = item.resultBlob || item.file;
-                          const targetName = item.resultFileName || item.file.name;
-                          downloadBlob(targetBlob, targetName);
-                          onNotifyDownload?.(targetName);
-                        }}
-                        className="p-1 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors focus-ring"
-                        title={`Download ${item.resultFileName || item.file.name}`}
-                        aria-label={`Download ${item.resultFileName || item.file.name}`}
-                      >
-                        <Download className="w-3.5 h-3.5" />
-                      </button>
+                      {item.resultBlob ? (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (!item.resultBlob) return;
+                            const targetName = item.resultFileName || item.file.name;
+                            downloadBlob(item.resultBlob, targetName);
+                            onNotifyDownload?.(targetName);
+                          }}
+                          className="p-1 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors focus-ring"
+                          title={`Download ${item.resultFileName || item.file.name}`}
+                          aria-label={`Download ${item.resultFileName || item.file.name}`}
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                        </button>
+                      ) : (
+                        <span className="text-[10px] text-[var(--text-muted)]">Saved</span>
+                      )}
                     </div>
                   )}
 
@@ -274,14 +306,14 @@ export const FilePanel: React.FC<FilePanelProps> = ({
                 </div>
               </div>
 
-              {/* Thin progress bar */}
+              {/* Thin progress bar (no inline styles for strict CSP style-src 'self') */}
               {item.status === 'processing' && (
-                <div className="w-full bg-[var(--border-subtle)] rounded-full h-1 overflow-hidden">
-                  <div
-                    className="bg-[var(--accent)] h-full transition-all duration-150"
-                    style={{ width: `${item.progress}%` }}
-                  />
-                </div>
+                <progress
+                  className="zero-progress w-full h-1 rounded-full overflow-hidden block"
+                  value={item.progress}
+                  max={100}
+                  aria-label={`Processing ${item.file.name}`}
+                />
               )}
 
               {/* Error message */}

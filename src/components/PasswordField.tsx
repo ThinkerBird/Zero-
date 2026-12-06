@@ -1,6 +1,7 @@
 import React, { useState, useRef } from 'react';
 import { Eye, EyeOff, Copy, Dices, Check, KeyRound, FileKey, X, Sparkles, Clipboard as ClipboardIcon } from 'lucide-react';
 import { PasswordStrength } from '../lib/crypto';
+import { copySecretWithAutoClear } from '../lib/clipboard';
 import { StrengthMeter } from './StrengthMeter';
 
 interface PasswordFieldProps {
@@ -40,12 +41,10 @@ export const PasswordField: React.FC<PasswordFieldProps> = ({
 
   const handleCopy = async () => {
     if (!password) return;
-    try {
-      await navigator.clipboard.writeText(password);
+    const copiedOk = await copySecretWithAutoClear(password);
+    if (copiedOk) {
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
-    } catch {
-      // Fallback
     }
   };
 

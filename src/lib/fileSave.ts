@@ -18,14 +18,54 @@ export interface FileSaveResult {
 // 768 KB binary chunk (multiple of 3 -> clean 1 MB base64 string per Capacitor bridge call)
 export const NATIVE_SAVE_CHUNK_SIZE = 768 * 1024;
 
+const WINDOWS_RESERVED_NAME_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\s*\..*)?$/i;
+
 /**
- * Sanitizes filename to prevent path traversal or invalid characters.
+ * Sanitizes filenames to prevent path traversal, Unicode Bidi spoofing, dotfiles,
+ * control character injection, and Windows reserved device names.
  */
 export function sanitizeFilename(filename: string): string {
-  if (!filename) return 'decrypted_file';
-  // Strip null bytes and directory traversal characters
-  const clean = filename.replace(/\0/g, '').replace(/[/\\?%*:|"<>]/g, '_').trim();
-  return clean || 'file';
+  if (!filename || typeof filename !== 'string') return 'decrypted_file';
+
+  let clean = filename
+    // Strip Unicode Bidi override / isolate / directional marks
+    .replace(/[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]/g, '')
+    // Strip ASCII and C1 control characters (including NUL, BS, CR, LF, TAB)
+    .replace(/[\u0000-\u001F\u007F-\u009F]/g, '');
+
+  // Repeatedly strip directory traversal ("..") path segments before replacing separators
+  let prev: string;
+  do {
+    prev = clean;
+    clean = clean.replace(/(?:^|[\\/])\.\.(?=[\\/]|$)/g, '');
+  } while (clean !== prev);
+
+  clean = clean
+    // Drop leading directory separators left after traversal stripping
+    .replace(/^[\\/]+/, '')
+    // Replace remaining path separators and invalid filename characters
+    .replace(/[/\\?%*:|"<>]/g, '_')
+    // Collapse repeated dots and strip leading/trailing dots and whitespace (blocks dotfiles)
+    .replace(/\.{2,}/g, '.')
+    .replace(/^[\s.]+/, '')
+    .replace(/[\s.]+$/, '')
+    .trim();
+
+  if (!clean) return 'decrypted_file';
+
+  if (WINDOWS_RESERVED_NAME_RE.test(clean)) {
+    clean = `_${clean}`;
+  }
+
+  if (clean.length > 255) {
+    clean = clean.slice(0, 255).replace(/[\s.]+$/, '');
+    if (!clean) return 'decrypted_file';
+    if (WINDOWS_RESERVED_NAME_RE.test(clean)) {
+      clean = `_${clean.slice(0, 254)}`;
+    }
+  }
+
+  return clean;
 }
 
 /**
@@ -61,8 +101,12 @@ export async function streamBlobInBase64Chunks(
   while (offset < blob.size) {
     const end = Math.min(blob.size, offset + chunkSize);
     const chunkBuffer = await blob.slice(offset, end).arrayBuffer();
-    const base64Chunk = chunkBufferToBase64(chunkBuffer);
-    await onChunk(base64Chunk, chunkIndex);
+    try {
+      const base64Chunk = chunkBufferToBase64(chunkBuffer);
+      await onChunk(base64Chunk, chunkIndex);
+    } finally {
+      new Uint8Array(chunkBuffer).fill(0);
+    }
     offset = end;
     chunkIndex++;
   }
@@ -117,6 +161,23 @@ async function saveViaChunkedFilesystem(blob: Blob, filename: string, directory:
 const activeObjectUrls = new Set<string>();
 
 /**
+ * Revokes all tracked blob: object URLs immediately (used during Emergency Wipe and auto-clear).
+ */
+export function revokeAllActiveObjectUrls(): number {
+  let revoked = 0;
+  for (const url of activeObjectUrls) {
+    try {
+      URL.revokeObjectURL(url);
+      revoked++;
+    } catch {
+      // Ignore revocation errors
+    }
+  }
+  activeObjectUrls.clear();
+  return revoked;
+}
+
+/**
  * Direct synchronous browser download trigger.
  * Executed synchronously inside user click gesture for maximum browser compatibility.
  */
@@ -131,7 +192,8 @@ export function triggerBrowserDownload(blob: Blob | File, rawFilename: string): 
     link.href = url;
     link.download = filename;
     link.rel = 'noopener';
-    link.style.display = 'none';
+    link.hidden = true;
+    link.className = 'hidden';
 
     document.body.appendChild(link);
     if (typeof link.click === 'function') {

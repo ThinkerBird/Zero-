@@ -59,6 +59,76 @@ export async function readClipboardText(): Promise<string | null> {
   throw new Error('Clipboard API is unavailable in this environment.');
 }
 
+export const CLIPBOARD_AUTO_CLEAR_MS = 30_000;
+
+let clipboardClearTimer: ReturnType<typeof setTimeout> | null = null;
+let hasOwnedClipboardSecret = false;
+
+async function writeClipboardText(value: string): Promise<void> {
+  if (Capacitor.isNativePlatform()) {
+    await Clipboard.write({ string: value });
+    return;
+  }
+  if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    await navigator.clipboard.writeText(value);
+    return;
+  }
+  throw new Error('Clipboard write API is unavailable in this environment.');
+}
+
+function clearScheduledClipboardTimer(): void {
+  if (clipboardClearTimer !== null) {
+    clearTimeout(clipboardClearTimer);
+    clipboardClearTimer = null;
+  }
+}
+
+/**
+ * Clears the system clipboard if this session placed a sensitive secret there.
+ */
+export async function clearOwnedClipboard(): Promise<void> {
+  clearScheduledClipboardTimer();
+  if (!hasOwnedClipboardSecret) {
+    return;
+  }
+  hasOwnedClipboardSecret = false;
+  try {
+    await writeClipboardText('');
+  } catch {
+    // Document may be unfocused when timeout fires
+  }
+}
+
+/**
+ * Copies a secret (passphrase or decrypted plaintext) to the clipboard and
+ * automatically clears it after timeoutMs (default 30 seconds).
+ */
+export async function copySecretWithAutoClear(
+  secret: string,
+  timeoutMs = CLIPBOARD_AUTO_CLEAR_MS
+): Promise<boolean> {
+  if (!secret) return false;
+  try {
+    await writeClipboardText(secret);
+    hasOwnedClipboardSecret = true;
+    clearScheduledClipboardTimer();
+    clipboardClearTimer = setTimeout(() => {
+      void clearOwnedClipboard();
+    }, timeoutMs);
+    if (
+      typeof clipboardClearTimer === 'object' &&
+      clipboardClearTimer !== null &&
+      'unref' in clipboardClearTimer &&
+      typeof (clipboardClearTimer as { unref?: () => void }).unref === 'function'
+    ) {
+      (clipboardClearTimer as { unref: () => void }).unref();
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Handles paste action with automatic focus and graceful hint fallback.
  * If reading clipboard succeeds, calls onPasted.

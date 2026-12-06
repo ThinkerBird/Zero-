@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Check, Copy, QrCode, Lock, ShieldAlert } from 'lucide-react';
 import { AppMode } from '../types';
+import { copySecretWithAutoClear } from '../lib/clipboard';
 
 interface OutputCardProps {
   mode: AppMode;
@@ -19,7 +20,12 @@ export const OutputCard: React.FC<OutputCardProps> = ({
   const handleCopy = async () => {
     if (!outputText) return;
     try {
-      await navigator.clipboard.writeText(outputText);
+      if (isEncrypt) {
+        await navigator.clipboard.writeText(outputText);
+      } else {
+        const copiedOk = await copySecretWithAutoClear(outputText);
+        if (!copiedOk) return;
+      }
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
     } catch {

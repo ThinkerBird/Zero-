@@ -203,3 +203,27 @@
     0 0 25px rgba(16, 185, 129, 0.5);
 }
 
+/* Native file processing progress bar (strict CSP without inline styles) */
+progress.zero-progress {
+  -webkit-appearance: none;
+  appearance: none;
+  border: none;
+  background-color: var(--border-subtle);
+}
+
+progress.zero-progress::-webkit-progress-bar {
+  background-color: var(--border-subtle);
+  border-radius: 9999px;
+}
+
+progress.zero-progress::-webkit-progress-value {
+  background-color: var(--accent);
+  border-radius: 9999px;
+  transition: width 150ms ease;
+}
+
+progress.zero-progress::-moz-progress-bar {
+  background-color: var(--accent);
+  border-radius: 9999px;
+  transition: width 150ms ease;
+}

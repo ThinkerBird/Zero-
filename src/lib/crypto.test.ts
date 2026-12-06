@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { gzipSync } from 'node:zlib';
 import {
   generateKeyfile,
   encryptFile,
@@ -7,9 +8,15 @@ import {
   encryptText,
   decryptText,
   deriveKey,
+  bufferToBase64,
+  base64ToBuffer,
+  wipeByteBuffer,
+  sanitizeFilename as cryptoSanitizeFilename,
+  DEFAULT_PBKDF2_ITERATIONS,
   LEGACY_PBKDF2_ITERATIONS,
   STREAM_CHUNK_SIZE,
 } from './crypto';
+import { sanitizeFilename as fileSaveSanitizeFilename } from './fileSave';
 
 function deriveChunkIvForTest(baseIv: Uint8Array, chunkIndex: number): Uint8Array {
   const chunkIv = new Uint8Array(12);
@@ -319,7 +326,7 @@ test('all multi-chunk tamper cases fail with exact "Decryption failed"', async (
   await expectExactDecryptionFailed(decryptFile(new File([appended], 'm.encc'), 'RightPass!', undefined, kfBuf), 'append extra bytes');
 });
 
-test('old v3 file containing encryptedAt still decrypts, ignores encryptedAt, and fails generically', async () => {
+test('legacy V1 and V3 decryption are blocked without explicit opt-in and succeed when opted in', async () => {
   const historicalTimestamp = 1700000000000;
   const legacyPlainBytes = new TextEncoder().encode('Legacy V3 archived document body.');
   const v3File = await buildLegacyV3File(
@@ -330,23 +337,207 @@ test('old v3 file containing encryptedAt still decrypts, ignores encryptedAt, an
     historicalTimestamp
   );
 
-  const restored = await decryptFile(v3File, 'LegacyV3Password!');
+  // Blocked without explicit opt-in
+  await expectExactDecryptionFailed(decryptFile(v3File, 'LegacyV3Password!'), 'v3 blocked without opt-in');
+
+  // Succeeds with explicit opt-in and ignores encryptedAt
+  const restored = await decryptFile(v3File, 'LegacyV3Password!', undefined, null, {
+    allowUnauthenticatedLegacy: true,
+  });
   assert.equal(restored.name, 'legacy-secret.txt');
   assert.equal(restored.type, 'text/plain');
   assert.notEqual(restored.lastModified, historicalTimestamp);
   assert.deepEqual(new Uint8Array(await restored.arrayBuffer()), legacyPlainBytes);
 
-  await expectExactDecryptionFailed(decryptFile(v3File, 'WrongLegacyPassword!'), 'v3 wrong password');
+  await expectExactDecryptionFailed(
+    decryptFile(v3File, 'WrongLegacyPassword!', undefined, null, { allowUnauthenticatedLegacy: true }),
+    'v3 wrong password'
+  );
+
+  // Build V1 unauthenticated legacy file
+  const v1Salt = crypto.getRandomValues(new Uint8Array(16));
+  const v1Iv = crypto.getRandomValues(new Uint8Array(12));
+  const v1Key = await deriveKey('LegacyV1Pass!', v1Salt, ['encrypt'], null, LEGACY_PBKDF2_ITERATIONS);
+  const v1Plain = new TextEncoder().encode('Legacy V1 body.');
+  const v1Meta = new TextEncoder().encode(JSON.stringify({ name: 'v1.txt', type: 'text/plain', compressed: false, size: v1Plain.length }));
+  const v1Cipher = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: v1Iv }, v1Key, v1Plain));
+  const v1Len = new ArrayBuffer(4);
+  new DataView(v1Len).setUint32(0, v1Meta.length, true);
+  const v1File = new File([v1Len, v1Meta, v1Salt, v1Iv, v1Cipher], 'v1.encc');
+
+  await expectExactDecryptionFailed(decryptFile(v1File, 'LegacyV1Pass!'), 'v1 blocked without opt-in');
+  const v1Restored = await decryptFile(v1File, 'LegacyV1Pass!', undefined, null, {
+    allowUnauthenticatedLegacy: true,
+  });
+  assert.equal(v1Restored.name, 'v1.txt');
+  assert.deepEqual(new Uint8Array(await v1Restored.arrayBuffer()), v1Plain);
 });
 
-test('encryptText / decryptText round trip succeeds without encryptedAt and fails generically', async () => {
+test('encryptText / decryptText produces ZERO:v3:, authenticates prefix/KDF/salt/IV, blocks 100k downgrade, and preserves legacy compatibility', async () => {
   const cipher = await encryptText('Sensitive note text', 'TextPassphrase99!');
-  assert.equal(cipher.startsWith('ZERO:v2:'), true);
+  assert.equal(cipher.startsWith('ZERO:v3:'), true);
   assert.equal(cipher.includes('encryptedAt'), false);
 
   const plain = await decryptText(cipher, 'TextPassphrase99!');
   assert.equal(plain, 'Sensitive note text');
 
   await expectExactDecryptionFailed(decryptText(cipher, 'WrongTextPass!'), 'decryptText wrong password');
-  await expectExactDecryptionFailed(decryptText('ZERO:v2:invalid!!', 'TextPassphrase99!'), 'decryptText invalid base64');
+  await expectExactDecryptionFailed(decryptText('ZERO:v3:invalid!!', 'TextPassphrase99!'), 'decryptText invalid base64');
+
+  // Tampered prefix (swap ZERO:v3: -> ZERO:v2: or ZERO:v9:) must fail
+  const payloadOnly = cipher.slice('ZERO:v3:'.length);
+  await expectExactDecryptionFailed(decryptText(`ZERO:v2:${payloadOnly}`, 'TextPassphrase99!'), 'tampered v3 prefix to v2');
+  await expectExactDecryptionFailed(decryptText(`ZERO:v9:${payloadOnly}`, 'TextPassphrase99!'), 'tampered v3 prefix to v9');
+
+  // Tampered header iterations (both out-of-bounds fast-fail and in-bounds modified iteration count)
+  const raw = base64ToBuffer(payloadOnly);
+  const badBounds = raw.slice();
+  new DataView(badBounds.buffer).setUint32(0, 100000, true);
+  const t0 = performance.now();
+  await expectExactDecryptionFailed(decryptText(`ZERO:v3:${bufferToBase64(badBounds)}`, 'TextPassphrase99!'), 'v3 out-of-bounds iterations');
+  assert.ok(performance.now() - t0 < 100, 'Out-of-bounds iterations in ZERO:v3: should fail before PBKDF2');
+
+  const tamperedSalt = raw.slice();
+  tamperedSalt[5] ^= 0x01;
+  await expectExactDecryptionFailed(decryptText(`ZERO:v3:${bufferToBase64(tamperedSalt)}`, 'TextPassphrase99!'), 'v3 tampered salt');
+
+  const tamperedIv = raw.slice();
+  tamperedIv[22] ^= 0x01;
+  await expectExactDecryptionFailed(decryptText(`ZERO:v3:${bufferToBase64(tamperedIv)}`, 'TextPassphrase99!'), 'v3 tampered iv');
+
+  // Legacy ZERO:v2: created with 600,000 iterations still decrypts
+  const v2Salt = crypto.getRandomValues(new Uint8Array(16));
+  const v2Iv = crypto.getRandomValues(new Uint8Array(12));
+  const v2Key = await deriveKey('LegacyText600k!', v2Salt, ['encrypt'], null, DEFAULT_PBKDF2_ITERATIONS);
+  const v2Enc = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: v2Iv }, v2Key, new TextEncoder().encode('v2-legacy-text')));
+  const v2Combined = new Uint8Array(28 + v2Enc.length);
+  v2Combined.set(v2Salt, 0);
+  v2Combined.set(v2Iv, 16);
+  v2Combined.set(v2Enc, 28);
+  assert.equal(await decryptText(`ZERO:v2:${bufferToBase64(v2Combined)}`, 'LegacyText600k!'), 'v2-legacy-text');
+
+  // Legacy 100k unprefixed V1 text still decrypts without prefix, MUST NOT decrypt when prefixed with ZERO:v2: or ZERO:v3:
+  const v1Salt = crypto.getRandomValues(new Uint8Array(16));
+  const v1Iv = crypto.getRandomValues(new Uint8Array(12));
+  const v1Key = await deriveKey('LegacyText100k!', v1Salt, ['encrypt'], null, LEGACY_PBKDF2_ITERATIONS);
+  const v1Enc = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: v1Iv }, v1Key, new TextEncoder().encode('v1-legacy-text')));
+  const v1Combined = new Uint8Array(28 + v1Enc.length);
+  v1Combined.set(v1Salt, 0);
+  v1Combined.set(v1Iv, 16);
+  v1Combined.set(v1Enc, 28);
+  const v1B64 = bufferToBase64(v1Combined);
+  assert.equal(await decryptText(v1B64, 'LegacyText100k!'), 'v1-legacy-text');
+  await expectExactDecryptionFailed(decryptText(`ZERO:v2:${v1B64}`, 'LegacyText100k!'), '100k prefixed as ZERO:v2: downgrade blocked');
+  await expectExactDecryptionFailed(decryptText(`ZERO:v3:${v1B64}`, 'LegacyText100k!'), '100k prefixed as ZERO:v3: downgrade blocked');
+});
+
+test('V2 legacy gzip decompression fails closed on corrupt/truncated streams and enforces streaming size cap', async () => {
+  async function buildV2CompressedFile(compressedPayload: Uint8Array, declaredOriginalSize: number, password: string): Promise<File> {
+    const MAGIC_V2 = new Uint8Array([0x5A, 0x45, 0x52, 0x4F, 0x02, 0x00]);
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const iterations = DEFAULT_PBKDF2_ITERATIONS;
+    const key = await deriveKey(password, salt, ['encrypt'], null, iterations);
+    const metaBytes = new TextEncoder().encode(
+      JSON.stringify({ name: 'archived.txt', type: 'text/plain', compressed: true, size: declaredOriginalSize })
+    );
+    const cipher = new Uint8Array(
+      await crypto.subtle.encrypt(
+        { name: 'AES-GCM', iv, additionalData: metaBytes },
+        key,
+        compressedPayload as unknown as BufferSource
+      )
+    );
+
+    const hdr = new ArrayBuffer(14 + metaBytes.length + 28);
+    const dv = new DataView(hdr);
+    new Uint8Array(hdr).set(MAGIC_V2, 0);
+    dv.setUint32(6, iterations, true);
+    dv.setUint32(10, metaBytes.length, true);
+    new Uint8Array(hdr).set(metaBytes, 14);
+    new Uint8Array(hdr).set(salt, 14 + metaBytes.length);
+    new Uint8Array(hdr).set(iv, 14 + metaBytes.length + 16);
+
+    return new File([hdr, cipher], 'archived.txt.encc');
+  }
+
+  // 1. Valid compressed V2 file decrypts cleanly
+  const validPlain = new TextEncoder().encode('Repeated benign text '.repeat(40));
+  const validGzip = new Uint8Array(gzipSync(validPlain));
+  const validV2 = await buildV2CompressedFile(validGzip, validPlain.length, 'GzipPass!');
+  const okRestored = await decryptFile(validV2, 'GzipPass!');
+  assert.deepEqual(new Uint8Array(await okRestored.arrayBuffer()), validPlain);
+
+  // 2. Corrupt / truncated gzip payload must fail with "Decryption failed" (never return raw compressed bytes)
+  const truncatedGzip = validGzip.slice(0, Math.max(4, validGzip.length - 8));
+  const corruptV2 = await buildV2CompressedFile(truncatedGzip, validPlain.length, 'GzipPass!');
+  await expectExactDecryptionFailed(decryptFile(corruptV2, 'GzipPass!'), 'truncated gzip in V2');
+
+  const garbageGzip = new TextEncoder().encode('NOT_GZIP_RAW_BYTES');
+  const invalidHeaderV2 = await buildV2CompressedFile(garbageGzip, garbageGzip.length, 'GzipPass!');
+  await expectExactDecryptionFailed(decryptFile(invalidHeaderV2, 'GzipPass!'), 'non-gzip compressed=true in V2');
+
+  // 3. Zip-bomb cap triggers during streaming when decompressed size exceeds cap for small declared size
+  const oversizedPlain = new Uint8Array(128 * 1024); // 128 KB zeros -> tiny compressed gzip
+  const bombGzip = new Uint8Array(gzipSync(oversizedPlain));
+  assert.ok(bombGzip.length < 2048);
+  const bombV2 = await buildV2CompressedFile(bombGzip, 100, 'GzipPass!'); // declared=100 -> cap = 4,296 bytes
+  await expectExactDecryptionFailed(decryptFile(bombV2, 'GzipPass!'), 'V2 oversized decompression bomb');
+});
+
+test('passphrase NFC normalization works across NFC/NFD inputs and preserves legacy raw-NFD decryption', async () => {
+  const nfcPass = 'café-🔐-naïve';
+  const nfdPass = 'cafe\u0301-🔐-nai\u0308ve';
+  assert.notEqual(nfcPass, nfdPass);
+  assert.equal(nfdPass.normalize('NFC'), nfcPass);
+
+  // Text round-trip encrypted with NFD decrypts with both NFC and NFD
+  const cipherFromNfd = await encryptText('unicode secret payload', nfdPass);
+  assert.equal(await decryptText(cipherFromNfd, nfcPass), 'unicode secret payload');
+  assert.equal(await decryptText(cipherFromNfd, nfdPass), 'unicode secret payload');
+
+  // Legacy ZERO:v2: text ciphertext encrypted directly with raw NFD still decrypts with NFD or NFC
+  const legacySalt = crypto.getRandomValues(new Uint8Array(16));
+  const legacyIv = crypto.getRandomValues(new Uint8Array(12));
+  const legacyKey = await deriveKey(nfdPass, legacySalt, ['encrypt'], null, DEFAULT_PBKDF2_ITERATIONS);
+  const legacyEnc = new Uint8Array(
+    await crypto.subtle.encrypt({ name: 'AES-GCM', iv: legacyIv }, legacyKey, new TextEncoder().encode('legacy-nfd-text'))
+  );
+  const legacyCombined = new Uint8Array(28 + legacyEnc.length);
+  legacyCombined.set(legacySalt, 0);
+  legacyCombined.set(legacyIv, 16);
+  legacyCombined.set(legacyEnc, 28);
+  const legacyCiphertext = `ZERO:v2:${bufferToBase64(legacyCombined)}`;
+  assert.equal(await decryptText(legacyCiphertext, nfdPass), 'legacy-nfd-text');
+
+  // V4 file encrypted with NFD passphrase decrypts cleanly under NFC passphrase (and vice versa)
+  const payload = new TextEncoder().encode('emoji-and-accent file payload');
+  const srcFile = new File([payload], 'résumé.txt', { type: 'text/plain' });
+  const { blob, fileName } = await encryptFile(srcFile, nfdPass);
+  const restoredWithNfc = await decryptFile(new File([blob], fileName), nfcPass);
+  assert.equal(restoredWithNfc.name, 'résumé.txt');
+  assert.deepEqual(new Uint8Array(await restoredWithNfc.arrayBuffer()), payload);
+
+  // Legacy V3 file created using un-normalized raw NFD key still decrypts with NFD (fallback after NFC miss)
+  const legacyV3 = await buildLegacyV3File(payload, 'old-nfd.txt', 'text/plain', nfdPass, 1700000000000);
+  const restoredLegacyNfd = await decryptFile(legacyV3, nfdPass, undefined, null, {
+    allowUnauthenticatedLegacy: true,
+  });
+  assert.equal(restoredLegacyNfd.name, 'old-nfd.txt');
+  assert.deepEqual(new Uint8Array(await restoredLegacyNfd.arrayBuffer()), payload);
+});
+
+test('wipeByteBuffer zeroes ArrayBuffer and Uint8Array views and crypto/fileSave share sanitizeFilename', () => {
+  assert.equal(cryptoSanitizeFilename, fileSaveSanitizeFilename);
+
+  const rawBuf = new ArrayBuffer(16);
+  const fullView = new Uint8Array(rawBuf);
+  fullView.fill(0xab);
+  wipeByteBuffer(rawBuf);
+  assert.equal(fullView.every((b) => b === 0), true);
+
+  const parent = new Uint8Array([1, 2, 3, 4, 5, 6]);
+  const sliceView = parent.subarray(2, 5);
+  wipeByteBuffer(sliceView);
+  assert.deepEqual(Array.from(parent), [1, 2, 0, 0, 0, 6]);
 });

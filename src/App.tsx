@@ -17,9 +17,10 @@ import {
   downloadBlob,
   computeKeyfileFingerprint,
   generateKeyfile,
+  wipeByteBuffer,
 } from './lib/crypto';
-import { saveFile } from './lib/fileSave';
-import { handleSafePaste } from './lib/clipboard';
+import { saveFile, revokeAllActiveObjectUrls } from './lib/fileSave';
+import { handleSafePaste, clearOwnedClipboard } from './lib/clipboard';
 import {
   initNotifications,
   requestNotificationPermissionOnUserAction,
@@ -88,12 +89,14 @@ export default function App() {
   const [password, setPassword] = useState('');
   const [keyfile, setKeyfile] = useState<File | null>(null);
   const [keyfileBuffer, setKeyfileBuffer] = useState<ArrayBuffer | null>(null);
+  const keyfileBufferRef = useRef<ArrayBuffer | null>(null);
   const [keyfileFingerprint, setKeyfileFingerprint] = useState<string | null>(null);
   const [inputText, setInputText] = useState('');
   const [outputText, setOutputText] = useState('');
   const [files, setFiles] = useState<FileItem[]>([]);
   const [payloadType, setPayloadType] = useState<PayloadType>('text');
   const [autoDownload, setAutoDownload] = useState(true);
+  const [allowUnauthenticatedLegacy, setAllowUnauthenticatedLegacy] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const isProcessingRef = useRef(false);
   const [isQrModalOpen, setIsQrModalOpen] = useState(false);
@@ -143,25 +146,38 @@ export default function App() {
     }
   }, [addToast]);
 
+  const clearSensitiveSessionState = useCallback(() => {
+    setInputText('');
+    setOutputText('');
+    setPassword('');
+    setKeyfile(null);
+    wipeByteBuffer(keyfileBufferRef.current);
+    keyfileBufferRef.current = null;
+    setKeyfileBuffer(null);
+    setKeyfileFingerprint(null);
+    setFiles([]);
+    setAllowUnauthenticatedLegacy(false);
+    setIsQrModalOpen(false);
+    revokeAllActiveObjectUrls();
+    void clearOwnedClipboard();
+  }, []);
+
   // Emergency Wipe Function (never activates while encrypting or decrypting)
   const handleEmergencyWipe = useCallback(() => {
     if (!shouldAllowEmergencyWipe(isProcessingRef.current)) {
       return;
     }
-    setInputText('');
-    setOutputText('');
-    setPassword('');
-    setKeyfile(null);
-    setKeyfileBuffer(null);
-    setKeyfileFingerprint(null);
-    setFiles([]);
-    setIsQrModalOpen(false);
+    clearSensitiveSessionState();
     setAutoClearBanner('Buffer emergency wiped. All sensitive credentials, keyfiles, and cache cleared.');
     addToast('Emergency Wipe Executed', 'All sensitive buffers were instantly cleared.', 'warning');
-  }, [addToast]);
+  }, [clearSensitiveSessionState, addToast]);
 
   // Keyfile Handlers
   const handleAttachKeyfile = async (file: File) => {
+    if (isProcessingRef.current) {
+      addToast('Operation in Progress', 'Wait until processing finishes before changing the keyfile.', 'warning');
+      return;
+    }
     if (file.size === 0) {
       addToast('Empty Keyfile', 'Keyfile is empty (0 bytes). Please attach a non-empty keyfile.', 'error');
       return;
@@ -173,6 +189,8 @@ export default function App() {
         return;
       }
       const fingerprint = await computeKeyfileFingerprint(buffer);
+      wipeByteBuffer(keyfileBufferRef.current);
+      keyfileBufferRef.current = buffer;
       setKeyfile(file);
       setKeyfileBuffer(buffer);
       setKeyfileFingerprint(fingerprint);
@@ -184,6 +202,12 @@ export default function App() {
   };
 
   const handleRemoveKeyfile = () => {
+    if (isProcessingRef.current) {
+      addToast('Operation in Progress', 'Wait until processing finishes before removing the keyfile.', 'warning');
+      return;
+    }
+    wipeByteBuffer(keyfileBufferRef.current);
+    keyfileBufferRef.current = null;
     setKeyfile(null);
     setKeyfileBuffer(null);
     setKeyfileFingerprint(null);
@@ -191,12 +215,18 @@ export default function App() {
   };
 
   const handleGenerateKeyfile = async () => {
+    if (isProcessingRef.current) {
+      addToast('Operation in Progress', 'Wait until processing finishes before generating a keyfile.', 'warning');
+      return;
+    }
     try {
       const { blob, fileName } = generateKeyfile();
       await saveFile(blob, fileName);
       const buffer = await blob.arrayBuffer();
       const file = new File([blob], fileName, { type: 'application/octet-stream' });
       const fingerprint = await computeKeyfileFingerprint(buffer);
+      wipeByteBuffer(keyfileBufferRef.current);
+      keyfileBufferRef.current = buffer;
       setKeyfile(file);
       setKeyfileBuffer(buffer);
       setKeyfileFingerprint(fingerprint);
@@ -231,14 +261,7 @@ export default function App() {
       setInactivityRemaining(evalResult.remainingSeconds);
 
       if (evalResult.shouldAutoClear) {
-        setInputText('');
-        setOutputText('');
-        setPassword('');
-        setKeyfile(null);
-        setKeyfileBuffer(null);
-        setKeyfileFingerprint(null);
-        setFiles([]);
-        setIsQrModalOpen(false);
+        clearSensitiveSessionState();
         setAutoClearBanner('Buffer auto-cleared due to 60s of inactivity to prevent physical surveillance.');
         addToast('Buffer Auto-Cleared', 'Cleared after 60s of inactivity for zero-knowledge safety.', 'info');
       }
@@ -251,7 +274,7 @@ export default function App() {
       window.removeEventListener('touchstart', markActivity);
       clearInterval(interval);
     };
-  }, [autoClearEnabled, isProcessing, password, keyfile, inputText, outputText, files.length, addToast]);
+  }, [autoClearEnabled, isProcessing, password, keyfile, inputText, outputText, files.length, clearSensitiveSessionState, addToast]);
 
   const passwordStrength = useMemo(() => {
     return calculatePasswordStrength(password);
@@ -260,8 +283,7 @@ export default function App() {
   const handleGeneratePassword = () => {
     const newPass = generateSecurePassword(24);
     setPassword(newPass);
-    navigator.clipboard.writeText(newPass).catch(() => {});
-    addToast('Password Generated & Copied', '24-character high-entropy cryptographic key generated.', 'success');
+    addToast('Password Generated', '24-character high-entropy passphrase generated.', 'success');
   };
 
   const handlePasteText = async () => {
@@ -384,27 +406,15 @@ export default function App() {
                 keyfileBuffer
               );
 
-              setFiles((prev) =>
-                prev.map((f) =>
-                  f.id === item.id
-                    ? {
-                        ...f,
-                        status: 'completed',
-                        progress: 100,
-                        resultBlob: blob,
-                        resultFileName: fileName,
-                      }
-                    : f
-                )
-              );
-
               let savedFilename = fileName;
               let saveSuccess = true;
+              let retainedBlob: Blob | undefined = blob;
               if (autoDownload) {
                 const saveRes = await saveFile(blob, fileName);
                 saveSuccess = saveRes.success;
                 savedFilename = saveRes.filename || fileName;
                 if (saveRes.success) {
+                  retainedBlob = undefined;
                   addToast(
                     'File Saved',
                     saveRes.method === 'native'
@@ -416,6 +426,20 @@ export default function App() {
                   addToast('Save Notice', saveRes.error || 'Could not save file to storage.', 'warning');
                 }
               }
+
+              setFiles((prev) =>
+                prev.map((f) =>
+                  f.id === item.id
+                    ? {
+                        ...f,
+                        status: 'completed',
+                        progress: 100,
+                        resultBlob: retainedBlob,
+                        resultFileName: fileName,
+                      }
+                    : f
+                )
+              );
 
               // Send completion notification (safe, never includes keys or passwords)
               await notifyOperationComplete({
@@ -434,30 +458,19 @@ export default function App() {
                     )
                   );
                 },
-                keyfileBuffer
-              );
-
-              setFiles((prev) =>
-                prev.map((f) =>
-                  f.id === item.id
-                    ? {
-                        ...f,
-                        status: 'completed',
-                        progress: 100,
-                        resultBlob: restoredFile,
-                        resultFileName: restoredFile.name,
-                      }
-                    : f
-                )
+                keyfileBuffer,
+                { allowUnauthenticatedLegacy }
               );
 
               let savedFilename = restoredFile.name;
               let saveSuccess = true;
+              let retainedBlob: Blob | undefined = restoredFile;
               if (autoDownload) {
                 const saveRes = await saveFile(restoredFile, restoredFile.name);
                 saveSuccess = saveRes.success;
                 savedFilename = saveRes.filename || restoredFile.name;
                 if (saveRes.success) {
+                  retainedBlob = undefined;
                   addToast(
                     'File Restored & Saved',
                     saveRes.method === 'native'
@@ -469,6 +482,20 @@ export default function App() {
                   addToast('Save Notice', saveRes.error || 'Could not save file to storage.', 'warning');
                 }
               }
+
+              setFiles((prev) =>
+                prev.map((f) =>
+                  f.id === item.id
+                    ? {
+                        ...f,
+                        status: 'completed',
+                        progress: 100,
+                        resultBlob: retainedBlob,
+                        resultFileName: restoredFile.name,
+                      }
+                    : f
+                )
+              );
 
               // Send completion notification (safe, never includes keys or passwords)
               await notifyOperationComplete({
@@ -605,6 +632,10 @@ export default function App() {
             onClearFiles={handleClearFiles}
             autoDownload={autoDownload}
             onToggleAutoDownload={() => setAutoDownload(!autoDownload)}
+            allowUnauthenticatedLegacy={allowUnauthenticatedLegacy}
+            onToggleAllowUnauthenticatedLegacy={() =>
+              setAllowUnauthenticatedLegacy((prev) => !prev)
+            }
             onNotifyDownload={(filename) =>
               addToast('File Downloaded', `${filename} saved or downloaded to your device.`, 'success')
             }

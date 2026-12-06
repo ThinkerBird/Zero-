@@ -86,6 +86,7 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,woff,woff2,svg,png}'],
+          globIgnores: ['assets/aistudio/**'],
           navigateFallback: base === '/' ? 'index.html' : `${base}index.html`,
           cleanupOutdatedCaches: true,
           importScripts: ['sw-notifications.js'],
